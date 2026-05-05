@@ -31,3 +31,12 @@ server/.env
 .wrangler
 server/.partykit
 server/.wrangler
+-e 
+# Environment and credential files
+.env
+.env.*
+*.env
+credentials.json
+*.pem
+*.key
+.credentials
