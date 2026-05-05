@@ -25,8 +25,8 @@ import { VaultSyncServer } from "./server";
 const MAX_BLOB_UPLOAD_BYTES = 10 * 1024 * 1024;
 const EXISTS_BATCH_LIMIT = 50;
 const R2_HEAD_CONCURRENCY = 4;
-const CORS_ALLOW_HEADERS = "Authorization, Content-Type";
-const CORS_ALLOW_METHODS = "GET, POST, PUT, OPTIONS";
+const CORS_ALLOW_HEADERS = "Authorization, Content-Type, X-YAOS-Device";
+const CORS_ALLOW_METHODS = "GET, POST, PUT, DELETE, OPTIONS";
 const CORS_EXPOSE_HEADERS = "X-YAOS-Snapshot-Day";
 const LOG_PREFIX = "[yaos-sync:worker]";
 
@@ -542,7 +542,7 @@ const worker = {
 
 		const authState = await getAuthState(env);
 
-		if (req.method === "GET" && url.pathname === "/") {
+		if (req.method === "GET" && url.pathname === "/setup") {
 			const body = authState.claimed
 				? renderRunningPage({
 					host: url.origin,
@@ -557,7 +557,7 @@ const worker = {
 			return html(body);
 		}
 
-		if (req.method === "GET" && url.pathname === "/mobile-setup") {
+		if (req.method === "GET" && url.pathname === "/setup/mobile") {
 			return html(
 				renderMobileSetupPage({
 					host: url.origin,
@@ -870,6 +870,53 @@ const worker = {
 						"X-YAOS-Snapshot-Day": result.index.day,
 					},
 				}));
+			}
+		}
+
+		if (resource === "files") {
+			// GET /vault/{vaultId}/files — list all active markdown files
+			if (req.method === "GET" && rest.length === 0) {
+				const stub = await getServerByName(env.YAOS_SYNC, vaultRoute.vaultId);
+				const res = await stub.fetch("https://internal/__yaos/files");
+				return withCors(res);
+			}
+
+			// GET /vault/{vaultId}/files/{path} — get file content
+			if (req.method === "GET" && rest.length >= 1) {
+				const filePath = rest.map(decodeURIComponent).join("/");
+				const stub = await getServerByName(env.YAOS_SYNC, vaultRoute.vaultId);
+				const res = await stub.fetch(
+					`https://internal/__yaos/file?path=${encodeURIComponent(filePath)}`,
+				);
+				return withCors(res);
+			}
+
+			// PUT /vault/{vaultId}/files/{path} — safe diff-write (or create)
+			if (req.method === "PUT" && rest.length >= 1) {
+				const filePath = rest.map(decodeURIComponent).join("/");
+				const device = req.headers.get("X-YAOS-Device") ?? undefined;
+				const content = await req.text();
+				const stub = await getServerByName(env.YAOS_SYNC, vaultRoute.vaultId);
+				const res = await stub.fetch("https://internal/__yaos/file", {
+					method: "POST",
+					headers: { "Content-Type": "application/json" },
+					body: JSON.stringify({ path: filePath, content, device }),
+				});
+				return withCors(res);
+			}
+
+			// DELETE /vault/{vaultId}/files/{path} — tombstone-delete
+			if (req.method === "DELETE" && rest.length >= 1) {
+				const filePath = rest.map(decodeURIComponent).join("/");
+				const device = req.headers.get("X-YAOS-Device") ?? undefined;
+				const qs = device
+					? `?path=${encodeURIComponent(filePath)}&device=${encodeURIComponent(device)}`
+					: `?path=${encodeURIComponent(filePath)}`;
+				const stub = await getServerByName(env.YAOS_SYNC, vaultRoute.vaultId);
+				const res = await stub.fetch(`https://internal/__yaos/file${qs}`, {
+					method: "DELETE",
+				});
+				return withCors(res);
 			}
 		}
 
