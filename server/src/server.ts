@@ -14,6 +14,7 @@ import {
 	prepareTraceEntryForStorage,
 	type TraceEntry as StoredTraceEntry,
 } from "./traceStore";
+import { applyDiffToYText } from "./diff";
 
 const MAX_DEBUG_TRACE_EVENTS = 200;
 const JOURNAL_COMPACT_MAX_ENTRIES = 50;
@@ -25,6 +26,15 @@ interface ServerTraceEntry extends StoredTraceEntry {}
 
 interface ServerEnv {
 	YAOS_BUCKET?: R2Bucket;
+}
+
+/** Metadata stored per file ID in the CRDT meta map. */
+interface FileMeta {
+	path: string;
+	deletedAt?: number;
+	deleted?: boolean;
+	mtime?: number;
+	device?: string;
 }
 
 function equalBytes(a: Uint8Array, b: Uint8Array): boolean {
@@ -134,6 +144,91 @@ export class VaultSyncServer extends YServer {
 				body = {};
 			}
 			return json(await this.createDailySnapshotMaybe(body.device));
+		}
+
+		// ----------------------------------------------------------------
+		// Web-app REST API (used by external web clients)
+		// ----------------------------------------------------------------
+
+		// GET /__yaos/files
+		// Returns { files: [{ path, fileId, mtime? }] } for all active markdown files.
+		if (request.method === "GET" && url.pathname === "/__yaos/files") {
+			await this.ensureDocumentLoaded();
+			const files: Array<{ path: string; fileId: string; mtime?: number }> = [];
+			const meta = this.document.getMap<FileMeta>("meta");
+			meta.forEach((m, fileId) => {
+				if (m.deletedAt != null || m.deleted === true) return;
+				if (typeof m.path === "string" && m.path.length > 0) {
+					files.push({ path: m.path, fileId, mtime: m.mtime });
+				}
+			});
+			return json({ files });
+		}
+
+		// GET /__yaos/file?path=X
+		// Returns { path, fileId, content, mtime? } for the active file at path.
+		if (request.method === "GET" && url.pathname === "/__yaos/file") {
+			await this.ensureDocumentLoaded();
+			const path = url.searchParams.get("path");
+			if (!path) return json({ error: "missing path" }, 400);
+			const { fileId, text } = this.resolveFileByPath(path);
+			if (!fileId || !text) return json({ error: "not found" }, 404);
+			const meta = this.document.getMap<FileMeta>("meta");
+			const m = meta.get(fileId);
+			return json({ path, fileId, content: text.toJSON(), mtime: m?.mtime });
+		}
+
+		// POST /__yaos/file
+		// Body: { path, content, device? }
+		// Applies a fast-diff to the existing Y.Text (safe write) or creates a new file.
+		if (request.method === "POST" && url.pathname === "/__yaos/file") {
+			await this.ensureDocumentLoaded();
+			let body: { path?: string; content?: string; device?: string } = {};
+			try {
+				body = await request.json();
+			} catch {
+				return json({ error: "invalid json" }, 400);
+			}
+			if (!body.path || typeof body.content !== "string") {
+				return json({ error: "missing path or content" }, 400);
+			}
+			const normalizedPath = this.normalizePath(body.path);
+			const { fileId, text } = this.resolveFileByPath(normalizedPath);
+			if (!fileId || !text) {
+				this.webAppCreateFile(normalizedPath, body.content, body.device);
+				return json({ ok: true, created: true });
+			}
+			const oldContent = text.toJSON();
+			applyDiffToYText(text, oldContent, body.content, "web-app");
+			const meta = this.document.getMap<FileMeta>("meta");
+			const m = meta.get(fileId);
+			if (m) {
+				meta.set(fileId, {
+					...m,
+					mtime: Date.now(),
+					...(body.device ? { device: body.device } : {}),
+				});
+			}
+			return json({ ok: true, created: false });
+		}
+
+		// DELETE /__yaos/file?path=X[&device=Y]
+		// Tombstone-deletes the file at the given path.
+		if (request.method === "DELETE" && url.pathname === "/__yaos/file") {
+			await this.ensureDocumentLoaded();
+			const path = url.searchParams.get("path");
+			const device = url.searchParams.get("device") ?? undefined;
+			if (!path) return json({ error: "missing path" }, 400);
+			const normalizedPath = this.normalizePath(path);
+			const { fileId } = this.resolveFileByPath(normalizedPath);
+			if (!fileId) return json({ error: "not found" }, 404);
+			const meta = this.document.getMap<FileMeta>("meta");
+			meta.set(fileId, {
+				path: normalizedPath,
+				deletedAt: Date.now(),
+				...(device ? { device } : {}),
+			});
+			return json({ ok: true });
 		}
 
 		await this.ensureDocumentLoaded();
@@ -324,6 +419,82 @@ export class VaultSyncServer extends YServer {
 		} catch (err) {
 			console.error(`${LOG_PREFIX} trace persist failed:`, err);
 		}
+	}
+
+	// ----------------------------------------------------------------
+	// Web-app helpers
+	// ----------------------------------------------------------------
+
+	/** Normalize a vault-relative path: forward slashes, no leading/trailing slash. */
+	private normalizePath(path: string): string {
+		return path
+			.replace(/\\/g, "/")
+			.replace(/\/+/g, "/")
+			.replace(/^\//, "")
+			.replace(/\/$/, "");
+	}
+
+	/**
+	 * Find the active fileId and Y.Text for a given vault-relative path.
+	 * Checks the v2 meta map first (authoritative), then falls back to the
+	 * legacy v1 pathToId map.
+	 */
+	private resolveFileByPath(path: string): { fileId: string | null; text: Y.Text | null } {
+		const meta = this.document.getMap<FileMeta>("meta");
+		const idToText = this.document.getMap<Y.Text>("idToText");
+		let foundFileId: string | null = null;
+
+		// v2: iterate meta to find the active entry with a matching path.
+		meta.forEach((m, fileId) => {
+			if (foundFileId) return;
+			if (m.deletedAt != null || m.deleted === true) return;
+			const mPath = typeof m.path === "string" ? this.normalizePath(m.path) : "";
+			if (mPath === path) {
+				foundFileId = fileId;
+			}
+		});
+
+		// v1 fallback: check legacy pathToId map.
+		if (!foundFileId) {
+			const pathToId = this.document.getMap<string>("pathToId");
+			const v1Id = pathToId.get(path) ?? null;
+			if (v1Id) {
+				const m = meta.get(v1Id);
+				if (!m || (m.deletedAt == null && m.deleted !== true)) {
+					foundFileId = v1Id;
+				}
+			}
+		}
+
+		const text = foundFileId ? (idToText.get(foundFileId) ?? null) : null;
+		return { fileId: foundFileId, text };
+	}
+
+	/** Create a new file entry in the Y.Doc (called when PUT targets a non-existent path). */
+	private webAppCreateFile(path: string, content: string, device?: string): void {
+		const fileId = this.generateWebAppFileId();
+		const ytext = new Y.Text();
+		const meta = this.document.getMap<FileMeta>("meta");
+		const idToText = this.document.getMap<Y.Text>("idToText");
+		this.document.transact(() => {
+			ytext.insert(0, content);
+			idToText.set(fileId, ytext);
+			meta.set(fileId, {
+				path,
+				mtime: Date.now(),
+				...(device ? { device } : {}),
+			});
+		});
+	}
+
+	/** Generate a random base64url fileId (~12 chars, 9 bytes of entropy). */
+	private generateWebAppFileId(): string {
+		const bytes = new Uint8Array(9);
+		crypto.getRandomValues(bytes);
+		return btoa(String.fromCharCode(...bytes))
+			.replace(/\+/g, "-")
+			.replace(/\//g, "_")
+			.replace(/=/g, "");
 	}
 
 	private getRoomId(): string {
