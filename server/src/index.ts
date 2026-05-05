@@ -542,7 +542,7 @@ const worker = {
 
 		const authState = await getAuthState(env);
 
-		if (req.method === "GET" && url.pathname === "/") {
+		if (req.method === "GET" && url.pathname === "/setup") {
 			const body = authState.claimed
 				? renderRunningPage({
 					host: url.origin,
@@ -557,7 +557,7 @@ const worker = {
 			return html(body);
 		}
 
-		if (req.method === "GET" && url.pathname === "/mobile-setup") {
+		if (req.method === "GET" && url.pathname === "/setup/mobile") {
 			return html(
 				renderMobileSetupPage({
 					host: url.origin,
